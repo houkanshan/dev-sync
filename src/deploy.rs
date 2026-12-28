@@ -68,11 +68,11 @@ impl Deployment {
         let digest = blake3::hash(&bytes).to_hex().to_string();
         ensure_installed(ssh_program, remote, &digest, &bytes)?;
 
-        let state_key = blake3::hash(remote_path.as_bytes()).to_hex().to_string();
+        let state_file = crate::snapshot::state_file_name(remote_path);
         Ok(Self {
             ssh_program: ssh_program.to_path_buf(),
             remote: remote.into(),
-            command: launch_command(&digest, remote_path, &state_key),
+            command: launch_command(&digest, remote_path, &state_file),
         })
     }
 
@@ -357,10 +357,10 @@ fn install_command(digest: &str) -> String {
     )
 }
 
-fn launch_command(digest: &str, root: &str, state_key: &str) -> String {
+fn launch_command(digest: &str, root: &str, state_file: &str) -> String {
     let name = shell_quote(&format!("devsync-agent-{digest}"));
     let root = shell_quote(root);
-    let state = shell_quote(&format!("{state_key}.json"));
+    let state = shell_quote(state_file);
     format!(
         "set -eu; cache=${{XDG_CACHE_HOME:-\"$HOME/.cache\"}}/devsync; exec \"$cache\"/{name} --root {root} --state \"$cache/state\"/{state}"
     )
@@ -444,7 +444,7 @@ mod tests {
         assert!(install.contains("devsync-agent-abc"));
         assert!(install.contains("mv \"$tmp\" \"$dst\""));
         assert!(!install.contains("cat >/dev/null"));
-        let launch = launch_command("abc", "/tmp/a b'c", "state");
+        let launch = launch_command("abc", "/tmp/a b'c", "state.json");
         assert!(launch.contains("--root '/tmp/a b'\\''c'"));
         assert!(launch.contains("--state \"$cache/state\"/'state.json'"));
     }

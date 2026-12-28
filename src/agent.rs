@@ -11,7 +11,7 @@ use crate::protocol::{
     AgentMessage, ClientMessage, PROTOCOL_VERSION, Plan, PlanKind, read_json, write_json,
 };
 use crate::snapshot::{
-    Entry, Snapshot, delta_state_id, state_id, validate_entries, validate_paths,
+    Entry, Snapshot, delta_state_id, state_file_name, state_id, validate_entries, validate_paths,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -111,6 +111,11 @@ fn transact_plan<R: Read, W: Write>(
     plan: Plan,
 ) -> Result<bool> {
     validate_plan(snapshot, recovery_required, &plan)?;
+    let stage = tempfile::Builder::new()
+        .prefix("devsync-stage-")
+        .tempdir_in(root.parent().context("target root has no parent")?)
+        .context("create staging directory")?;
+    let mut seeded = BTreeSet::new();
     let (needed, mut changed, observed_unchanged) = match &plan.kind {
         PlanKind::Full { entries } => {
             let removals = full_removals(snapshot, recovery_paths, entries);
@@ -122,6 +127,11 @@ fn transact_plan<R: Read, W: Write>(
                         diff.needed.insert(path.clone());
                     }
                 }
+            }
+            // Later syncs send little, so only the first one is worth reading neighbors for.
+            if snapshot.generation == 0 {
+                seeded = seed_from_neighbors(root, state_path, stage.path(), entries, &diff.needed);
+                diff.needed.retain(|path| !seeded.contains(path));
             }
             write_json(
                 &mut *output,
@@ -142,10 +152,6 @@ fn transact_plan<R: Read, W: Write>(
         ),
     };
 
-    let stage = tempfile::Builder::new()
-        .prefix("devsync-stage-")
-        .tempdir_in(root.parent().context("target root has no parent")?)
-        .context("create staging directory")?;
     for expected in &needed {
         let Some(ClientMessage::Payload { path, length }) = read_json(input)? else {
             bail!("expected payload for {}", expected.display());
@@ -171,7 +177,8 @@ fn transact_plan<R: Read, W: Write>(
     };
 
     if let PlanKind::Full { entries } = &plan.kind {
-        let promoted = revalidate_skipped_full_paths(root, entries, &needed, &observed_unchanged)?;
+        let staged = needed.union(&seeded).cloned().collect();
+        let promoted = revalidate_skipped_full_paths(root, entries, &staged, &observed_unchanged)?;
         changed.extend(promoted);
     }
     let intent = intent_paths(snapshot, recovery_paths, &plan.kind, &changed);
@@ -505,6 +512,88 @@ fn has_safe_real_parents(root: &Path, relative: &Path) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Stages wanted files that another synced root in the same parent directory already has, such
+/// as another worktree of the project. `fs::copy` clones on APFS, so these take no transfer
+/// and no extra disk space until one side changes. Returns the staged paths; anything that
+/// goes wrong with a file only means that the client sends it.
+fn seed_from_neighbors(
+    root: &Path,
+    state_path: &Path,
+    stage: &Path,
+    entries: &BTreeMap<PathBuf, Entry>,
+    needed: &BTreeSet<PathBuf>,
+) -> BTreeSet<PathBuf> {
+    let mut wanted: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
+    for path in needed {
+        if let Some(Entry::File { digest, .. }) = entries.get(path) {
+            wanted.entry(digest).or_default().push(path);
+        }
+    }
+    let mut seeded = BTreeSet::new();
+    let (Some(parent), Some(states)) = (root.parent(), state_path.parent()) else {
+        return seeded;
+    };
+    let Ok(neighbors) = fs::read_dir(parent) else {
+        return seeded;
+    };
+    for neighbor in neighbors.flatten().map(|neighbor| neighbor.path()) {
+        if wanted.is_empty() {
+            break;
+        }
+        if neighbor == root {
+            continue;
+        }
+        let Some(state) = neighbor.to_str().map(state_file_name) else {
+            continue;
+        };
+        let Ok(snapshot) = load_snapshot(&states.join(state)) else {
+            continue;
+        };
+        for (path, entry) in &snapshot.entries {
+            let Entry::File { digest, .. } = entry else {
+                continue;
+            };
+            let Some(targets) = wanted.get_mut(digest.as_str()) else {
+                continue;
+            };
+            let source = neighbor.join(path);
+            targets.retain(|target| {
+                let staged = stage.join(target);
+                if stage_copy(&source, &staged, &entries[*target]).is_ok() {
+                    seeded.insert((*target).clone());
+                    return false;
+                }
+                let _ = fs::remove_file(&staged);
+                true
+            });
+            if targets.is_empty() {
+                wanted.remove(digest.as_str());
+            }
+        }
+    }
+    seeded
+}
+
+fn stage_copy(source: &Path, staged: &Path, expected: &Entry) -> Result<()> {
+    if !fs::symlink_metadata(source)?.is_file() {
+        bail!("not a regular file: {}", source.display());
+    }
+    if let Some(parent) = staged.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, staged)?;
+    // Verify the copy, not the source: the neighbor may have drifted or be changing now.
+    if !expected.payload_matches(&Entry::from_path(staged)?) {
+        bail!("content differs from the plan: {}", source.display());
+    }
+    // A clone keeps the neighbor's modification time. Received files get the current time.
+    OpenOptions::new()
+        .write(true)
+        .open(staged)?
+        .set_modified(std::time::SystemTime::now())?;
+    Ok(())
 }
 
 fn receive_payload<R: Read>(
@@ -1284,6 +1373,61 @@ mod tests {
                 & 0o111,
             0
         );
+    }
+
+    #[test]
+    fn first_sync_reuses_neighbor_files_but_requests_drifted_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_for = |root: &Path| {
+            temp.path()
+                .join("state")
+                .join(state_file_name(root.to_str().unwrap()))
+        };
+        let first_plan = |entries: BTreeMap<PathBuf, Entry>| Plan {
+            expected_generation: 0,
+            expected_state_id: state_id(&BTreeMap::new()).unwrap(),
+            generation: 1,
+            state_id: state_id(&entries).unwrap(),
+            kind: PlanKind::Full { entries },
+        };
+        let neighbor = temp.path().join("neighbor");
+        let old = BTreeMap::from([
+            (PathBuf::from("old/name"), entry(b"same", false)),
+            (PathBuf::from("drifted"), entry(b"wanted", false)),
+        ]);
+        transact(
+            &neighbor,
+            &state_for(&neighbor),
+            first_plan(old),
+            &[
+                (PathBuf::from("drifted"), b"wanted"),
+                (PathBuf::from("old/name"), b"same"),
+            ],
+        );
+        fs::write(neighbor.join("drifted"), b"edited").unwrap();
+
+        // `transact` fails if the agent expects any other payloads than these.
+        let root = temp.path().join("root");
+        let new = BTreeMap::from([
+            (PathBuf::from("a"), entry(b"same", true)),
+            (PathBuf::from("b/c"), entry(b"same", false)),
+            (PathBuf::from("drifted"), entry(b"wanted", false)),
+        ]);
+        transact(
+            &root,
+            &state_for(&root),
+            first_plan(new),
+            &[(PathBuf::from("drifted"), b"wanted")],
+        );
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"same");
+        assert_eq!(fs::read(root.join("b/c")).unwrap(), b"same");
+        assert_eq!(fs::read(root.join("drifted")).unwrap(), b"wanted");
+        let mode = |path| fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode("a"), mode("b/c")), (0o755, 0o644));
+
+        fs::write(root.join("b/c"), b"changed here").unwrap();
+        assert_eq!(fs::read(neighbor.join("old/name")).unwrap(), b"same");
+        assert_eq!(fs::read(neighbor.join("drifted")).unwrap(), b"edited");
     }
 
     #[test]

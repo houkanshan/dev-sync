@@ -149,6 +149,12 @@ pub fn delta_state_id(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Names the agent state file of a target root. The agent also uses this to find the
+/// state of neighboring roots, so the client and the agent must agree on it.
+pub fn state_file_name(remote_path: &str) -> String {
+    format!("{}.json", blake3::hash(remote_path.as_bytes()).to_hex())
+}
+
 pub fn validate_relative_path(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty()
         || path.is_absolute()
