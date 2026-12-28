@@ -12,6 +12,7 @@ use crate::protocol::{
 };
 use crate::snapshot::{
     Entry, Snapshot, delta_state_id, state_file_name, state_id, validate_entries, validate_paths,
+    validate_relative_path,
 };
 
 #[derive(Deserialize, Serialize)]
@@ -542,7 +543,8 @@ fn seed_from_neighbors(
         if wanted.is_empty() {
             break;
         }
-        if neighbor == root {
+        // A symlink could lead outside the synced directories.
+        if neighbor == root || !fs::symlink_metadata(&neighbor).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
         let Some(state) = neighbor.to_str().map(state_file_name) else {
@@ -558,6 +560,11 @@ fn seed_from_neighbors(
             let Some(targets) = wanted.get_mut(digest.as_str()) else {
                 continue;
             };
+            if validate_relative_path(path).is_err()
+                || !has_safe_real_parents(&neighbor, path).unwrap_or(false)
+            {
+                continue;
+            }
             let source = neighbor.join(path);
             targets.retain(|target| {
                 let staged = stage.join(target);
@@ -1428,6 +1435,52 @@ mod tests {
         fs::write(root.join("b/c"), b"changed here").unwrap();
         assert_eq!(fs::read(neighbor.join("old/name")).unwrap(), b"same");
         assert_eq!(fs::read(neighbor.join("drifted")).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn first_sync_does_not_read_neighbors_through_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("elsewhere/outside");
+        fs::create_dir_all(outside.join("dir")).unwrap();
+        fs::write(outside.join("dir/file"), b"same").unwrap();
+        let parent = temp.path().join("parent");
+        let states = temp.path().join("state");
+        let entries = BTreeMap::from([(PathBuf::from("dir/file"), entry(b"same", false))]);
+        let seeded_from = |neighbor: &Path| {
+            let state = states.join(state_file_name(neighbor.to_str().unwrap()));
+            fs::create_dir_all(&states).unwrap();
+            let snapshot = Snapshot {
+                generation: 1,
+                state_id: state_id(&entries).unwrap(),
+                entries: entries.clone(),
+            };
+            save_snapshot(&state, &snapshot).unwrap();
+            let stage = tempfile::tempdir().unwrap();
+            let needed = entries.keys().cloned().collect();
+            let root = parent.join("root");
+            let seeded = seed_from_neighbors(
+                &root,
+                &states.join("root.json"),
+                stage.path(),
+                &entries,
+                &needed,
+            );
+            fs::remove_file(state).unwrap();
+            seeded.len()
+        };
+
+        let real = parent.join("real");
+        fs::create_dir_all(real.join("dir")).unwrap();
+        fs::write(real.join("dir/file"), b"same").unwrap();
+        assert_eq!(seeded_from(&real), 1);
+
+        fs::remove_dir_all(real.join("dir")).unwrap();
+        symlink(outside.join("dir"), real.join("dir")).unwrap();
+        assert_eq!(seeded_from(&real), 0, "symlinked directory");
+
+        let linked = parent.join("linked");
+        symlink(&outside, &linked).unwrap();
+        assert_eq!(seeded_from(&linked), 0, "symlinked root");
     }
 
     #[test]
