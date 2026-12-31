@@ -328,7 +328,14 @@ fn artifact_dir() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("DEVSYNC_AGENT_ARTIFACT_DIR") {
         return Ok(path.into());
     }
-    Ok(std::env::current_exe()?
+    executable_dir(&std::env::current_exe()?)
+}
+
+/// The agent artifacts are next to the real executable, not next to a link to it.
+fn executable_dir(executable: &Path) -> Result<PathBuf> {
+    Ok(executable
+        .canonicalize()
+        .with_context(|| format!("resolve {}", executable.display()))?
         .parent()
         .context("current executable has no parent")?
         .to_path_buf())
@@ -387,6 +394,20 @@ mod tests {
         assert_eq!(
             normalize_platform("Darwin", "x86_64").unwrap().tuple(),
             "darwin-x86_64"
+        );
+    }
+
+    #[test]
+    fn artifacts_are_found_through_a_linked_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("install");
+        fs::create_dir(&install).unwrap();
+        fs::write(install.join("devsync"), b"cli").unwrap();
+        let link = temp.path().join("devsync");
+        std::os::unix::fs::symlink(install.join("devsync"), &link).unwrap();
+        assert_eq!(
+            executable_dir(&link).unwrap(),
+            install.canonicalize().unwrap()
         );
     }
 
