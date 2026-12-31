@@ -415,6 +415,8 @@ fn custom_ignored_tracked(
 fn git_ignored_paths(root: &Path, paths: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
     let groups = PathsByRepository::new(root, paths);
     let mut ignored = repository_ignored_paths(root, &groups.outer_queries())?;
+    // Its rules apply even if Git ignores the file itself, as many global ignore lists do.
+    ignored.remove(Path::new(".devsyncignore"));
     for (repository, paths) in &groups.nested {
         let nested = if ignored.contains(repository) {
             paths.clone()
@@ -821,6 +823,24 @@ mod tests {
         let delta = dirty_entries(temp.path(), &kept, &previous).unwrap();
         assert_eq!(delta.keys().cloned().collect::<BTreeSet<_>>(), changed);
         assert_eq!(delta[Path::new("vendor/lib/removed")], None);
+    }
+
+    #[test]
+    fn git_ignored_devsyncignore_changes_still_reconcile() {
+        let temp = repo_with_submodules();
+        for repository in ["", "vendor/lib"] {
+            let ignore = temp.path().join(repository).join(".gitignore");
+            fs::write(ignore, b"dist/\n.devsyncignore\n").unwrap();
+        }
+        let clone = temp.path().join("dist/clone");
+        fs::create_dir_all(&clone).unwrap();
+        git(&clone, ["init", "-q"]);
+        for path in [".devsyncignore", "vendor/lib/.devsyncignore"] {
+            let changed = paths([path, "dist/clone/.devsyncignore"]);
+            let kept = retain_relevant_changes(temp.path(), changed).unwrap();
+            assert_eq!(kept, paths([path]));
+            assert!(needs_reconcile(temp.path(), &kept));
+        }
     }
 
     #[test]
