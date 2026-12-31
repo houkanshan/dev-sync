@@ -55,3 +55,9 @@ project, instead of transferring them. On APFS these copies share disk space unt
 side changes. Normal Watchman batches inspect only dirty literal
 paths and skip Git-ignored / `.git` noise. Index-only events full-validate only when
 `git ls-files` membership changes (`git add -f` / `git rm --cached`).
+
+Files in submodules and other nested Git repositories are synced too. Each repository
+applies its own `.gitignore` and `.devsyncignore`; the outer `.devsyncignore` can only
+exclude a nested repository as a whole. Submodules that are not checked out are skipped.
+An index-only change inside a nested repository is synced at the next full validation,
+such as `devsync flush`.

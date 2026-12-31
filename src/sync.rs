@@ -10,8 +10,6 @@ use devsync::protocol::{Plan, PlanKind};
 use devsync::snapshot::{Entry, Snapshot, delta_state_id, state_id, validate_relative_path};
 use devsync::transport::RemoteState;
 
-pub const RECONCILE_PATHS: [&str; 2] = [".devsyncignore", ".git/info/exclude"];
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlanMode {
     Full,
@@ -190,10 +188,9 @@ fn is_index_path(path: &Path) -> bool {
 }
 
 fn is_eligibility_path(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == ".gitignore")
-        || RECONCILE_PATHS
-            .iter()
-            .any(|required| path == Path::new(required))
+    path.file_name()
+        .is_some_and(|name| name == ".gitignore" || name == ".devsyncignore")
+        || path == Path::new(".git/info/exclude")
 }
 
 fn dirty_is_ambiguous(paths: &BTreeSet<PathBuf>, previous: &BTreeMap<PathBuf, Entry>) -> bool {
@@ -220,7 +217,77 @@ fn scan_entries(root: &Path, paths: BTreeSet<PathBuf>) -> Result<BTreeMap<PathBu
         .collect()
 }
 
+/// Every file to sync, including files in submodules and other nested repositories.
 fn manifest(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
+    for path in repository_manifest(root)? {
+        let absolute = root.join(&path);
+        if !absolute.is_dir() || absolute.is_symlink() {
+            files.insert(path);
+        } else if is_repository(&absolute) {
+            files.extend(manifest(&absolute)?.iter().map(|file| path.join(file)));
+        }
+        // Any other directory is a submodule that is not checked out, so it has no files.
+    }
+    Ok(files)
+}
+
+fn is_repository(directory: &Path) -> bool {
+    // A submodule has a `.git` file and an ordinary clone has a `.git` directory.
+    directory.join(".git").exists()
+}
+
+/// Paths of one repository, and paths in the repositories directly nested in it.
+#[derive(Default)]
+struct PathsByRepository {
+    own: BTreeSet<PathBuf>,
+    /// Keyed by the nested repository; its paths are relative to it.
+    nested: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+}
+
+impl PathsByRepository {
+    /// Git answers questions about a path only in the repository that contains it.
+    fn new(root: &Path, paths: &BTreeSet<PathBuf>) -> Self {
+        let mut groups = Self::default();
+        // Changes often share a directory, so look each one up on disk only once.
+        let mut repositories = BTreeMap::<&Path, Option<&Path>>::new();
+        for path in paths {
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let repository = *repositories.entry(parent).or_insert_with(|| {
+                parent
+                    .ancestors()
+                    .filter(|directory| {
+                        !directory.as_os_str().is_empty() && is_repository(&root.join(directory))
+                    })
+                    .last()
+            });
+            match repository {
+                Some(repository) => {
+                    let relative = path
+                        .strip_prefix(repository)
+                        .expect("an ancestor is a prefix of its path");
+                    groups
+                        .nested
+                        .entry(repository.to_path_buf())
+                        .or_default()
+                        .insert(relative.to_path_buf());
+                }
+                None => {
+                    groups.own.insert(path.clone());
+                }
+            }
+        }
+        groups
+    }
+
+    /// The outer repository decides whether a nested repository is synced at all.
+    fn outer_queries(&self) -> BTreeSet<PathBuf> {
+        self.own.iter().chain(self.nested.keys()).cloned().collect()
+    }
+}
+
+/// Paths Git lists for one repository. A nested repository is listed as a single directory.
+fn repository_manifest(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut command = Command::new("git");
     command.current_dir(root).args([
         "ls-files",
@@ -238,6 +305,21 @@ fn manifest(root: &Path) -> Result<BTreeSet<PathBuf>> {
 }
 
 fn eligible_literals(root: &Path, candidates: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
+    let groups = PathsByRepository::new(root, candidates);
+    let mut eligible = repository_eligible_literals(root, &groups.outer_queries())?;
+    for (repository, paths) in &groups.nested {
+        if eligible.remove(repository) {
+            let files = eligible_literals(&root.join(repository), paths)?;
+            eligible.extend(files.iter().map(|file| repository.join(file)));
+        }
+    }
+    Ok(eligible)
+}
+
+fn repository_eligible_literals(
+    root: &Path,
+    candidates: &BTreeSet<PathBuf>,
+) -> Result<BTreeSet<PathBuf>> {
     if candidates.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -331,6 +413,25 @@ fn custom_ignored_tracked(
 }
 
 fn git_ignored_paths(root: &Path, paths: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
+    let groups = PathsByRepository::new(root, paths);
+    let mut ignored = repository_ignored_paths(root, &groups.outer_queries())?;
+    for (repository, paths) in &groups.nested {
+        let nested = if ignored.contains(repository) {
+            paths.clone()
+        } else {
+            let (candidates, mut dropped): (BTreeSet<_>, BTreeSet<_>) = paths
+                .iter()
+                .cloned()
+                .partition(|path| is_literal_candidate(path));
+            dropped.extend(git_ignored_paths(&root.join(repository), &candidates)?);
+            dropped
+        };
+        ignored.extend(nested.iter().map(|path| repository.join(path)));
+    }
+    Ok(ignored)
+}
+
+fn repository_ignored_paths(root: &Path, paths: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
     if paths.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -606,6 +707,140 @@ mod tests {
         let mut paths = BTreeSet::from([PathBuf::from(".git/index"), PathBuf::from("kept.txt")]);
         assert!(!take_index_eligibility_change(temp.path(), &previous, &mut paths).unwrap());
         assert_eq!(paths, BTreeSet::from([PathBuf::from("kept.txt")]));
+    }
+
+    /// A repository with a submodule that has its own submodule, and one that is not checked out.
+    fn repo_with_submodules() -> tempfile::TempDir {
+        let temp = repo();
+        for (repository, submodule) in [("vendor/lib", "deep"), ("", "vendor/lib")] {
+            let repository = temp.path().join(repository);
+            fs::create_dir_all(repository.join(submodule)).unwrap();
+            for directory in [&repository, &repository.join(submodule)] {
+                git(directory, ["init", "-q"]);
+                fs::write(directory.join(".gitignore"), b"dist/\n").unwrap();
+                fs::write(directory.join("file"), b"one").unwrap();
+                git(directory, ["add", ".gitignore", "file"]);
+                git(
+                    directory,
+                    [
+                        "-c",
+                        "user.name=t",
+                        "-c",
+                        "user.email=t@t",
+                        "commit",
+                        "-qm",
+                        "x",
+                    ],
+                );
+            }
+            git(&repository, ["add", submodule]);
+        }
+        git(
+            temp.path(),
+            [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,vendor/absent",
+            ],
+        );
+        fs::create_dir(temp.path().join("vendor/absent")).unwrap();
+        temp
+    }
+
+    fn paths<const N: usize>(paths: [&str; N]) -> BTreeSet<PathBuf> {
+        paths.into_iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn full_plan_includes_submodule_files() {
+        let temp = repo_with_submodules();
+        fs::create_dir(temp.path().join("vendor/lib/dist")).unwrap();
+        fs::write(temp.path().join("vendor/lib/dist/out"), b"x").unwrap();
+        fs::write(temp.path().join("vendor/lib/untracked"), b"x").unwrap();
+        let expected = paths([
+            ".gitignore",
+            "file",
+            "vendor/lib/.gitignore",
+            "vendor/lib/file",
+            "vendor/lib/untracked",
+            "vendor/lib/deep/.gitignore",
+            "vendor/lib/deep/file",
+        ]);
+        let entries = full_entries(temp.path()).unwrap();
+        assert_eq!(entries.into_keys().collect::<BTreeSet<_>>(), expected);
+
+        fs::write(temp.path().join(".devsyncignore"), b"vendor/lib\n").unwrap();
+        let mut entries = full_entries(temp.path()).unwrap();
+        // The developer's global ignore rules may or may not cover this file.
+        entries.remove(Path::new(".devsyncignore"));
+        assert_eq!(
+            entries.into_keys().collect::<BTreeSet<_>>(),
+            paths([".gitignore", "file"])
+        );
+    }
+
+    #[test]
+    fn submodule_changes_are_planned_without_a_full_scan() {
+        let temp = repo_with_submodules();
+        let lib = temp.path().join("vendor/lib");
+        fs::write(lib.join("removed"), b"x").unwrap();
+        let previous = full_entries(temp.path()).unwrap();
+        fs::remove_file(lib.join("removed")).unwrap();
+        fs::write(lib.join("file"), b"two").unwrap();
+        fs::write(lib.join("deep/file"), b"two").unwrap();
+        fs::write(lib.join("added"), b"x").unwrap();
+        fs::create_dir(lib.join("dist")).unwrap();
+        fs::write(lib.join("dist/out"), b"x").unwrap();
+
+        let kept = retain_relevant_changes(
+            temp.path(),
+            paths([
+                "file",
+                "vendor/lib/.git",
+                "vendor/lib/.git/index",
+                "vendor/lib/deep/.git/index",
+                "vendor/lib/dist",
+                "vendor/lib/dist/out",
+                "vendor/lib/file",
+                "vendor/lib/deep/file",
+                "vendor/lib/added",
+                "vendor/lib/removed",
+            ]),
+        )
+        .unwrap();
+        let changed = paths([
+            "vendor/lib/file",
+            "vendor/lib/deep/file",
+            "vendor/lib/added",
+            "vendor/lib/removed",
+        ]);
+        assert_eq!(kept, &changed | &paths(["file"]));
+        assert!(!needs_reconcile(temp.path(), &kept));
+
+        let delta = dirty_entries(temp.path(), &kept, &previous).unwrap();
+        assert_eq!(delta.keys().cloned().collect::<BTreeSet<_>>(), changed);
+        assert_eq!(delta[Path::new("vendor/lib/removed")], None);
+    }
+
+    #[test]
+    fn repositories_in_ignored_directories_stay_ignored() {
+        let temp = repo_with_submodules();
+        let ignored = temp.path().join("dist/clone");
+        fs::create_dir_all(&ignored).unwrap();
+        git(&ignored, ["init", "-q"]);
+        fs::write(ignored.join("file"), b"x").unwrap();
+        let changed = paths(["dist/clone/file"]);
+        assert!(
+            retain_relevant_changes(temp.path(), changed.clone())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            dirty_entries(temp.path(), &changed, &BTreeMap::new())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn git(root: &Path, args: impl IntoIterator<Item = &'static str>) {
