@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Build the release binaries into bin/. A binary that did not change keeps its file, so its
+# modification time tells which running daemons are older than it.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) tuple=darwin-aarch64 ;;
+  Darwin-x86_64) tuple=darwin-x86_64 ;;
+  Linux-aarch64|Linux-arm64) tuple=linux-aarch64 ;;
+  Linux-x86_64) tuple=linux-x86_64 ;;
+  *) echo "unsupported native agent platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
+esac
+mkdir -p bin
+# Hashing every file on a full sync is several times slower in a debug build.
+cargo build --release --bins
+
+install_binary() { # built file, name in bin/
+  cmp -s "$1" "bin/$2" && return
+  cp "$1" "bin/$2.new"
+  mv -f "bin/$2.new" "bin/$2"
+}
+# The daemon deploys the agent, so replace the agent first.
+install_binary target/release/devsync-agent devsync-agent
+install_binary target/release/devsync-agent "devsync-agent-$tuple"
+install_binary target/release/devsync devsync
